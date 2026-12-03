@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Context, Result};
 use guber_wire::{ServerMsg, job_req::{Exec, JobDescription, JobDispatch, WorkingDir}, machine::{MachineDesc, MachineStatus}, protocol::ClientMsg, sel_expr::MachineSel};
 use log::debug;
-use tokio::{io::split, net::TcpListener, sync::oneshot, time::Instant};
+use tokio::{io::split, net::TcpListener, sync::oneshot, task::JoinSet, time::Instant};
 use tokio_rustls::{
     TlsAcceptor,
     rustls::{
@@ -163,6 +163,7 @@ impl State {
     fn add_machine(&self, state: ClientState) -> Arc<ClientState> {
         let mut lock = self.machines.lock().unwrap();
         let a = Arc::new(state);
+        // TODO: do something with dead machines
         Arc::make_mut(&mut lock).push(Arc::clone(&a));
         a
     }
@@ -182,28 +183,52 @@ impl State {
         let _ = ch.send(done);
     }
 
-    async fn run_job(&self, req: &JobDescription) -> Result<Vec<JobDone>> {
+    /// Starts the jobs, returning the vec of (node names, job id), and a future to wait on
+    async fn start_jobs(&self, req: &JobDescription) -> Result<(Vec<(String, u64)>, JobResults)> {
         let machs = self.get_machines();
 
         let mut js = tokio::task::JoinSet::new();
         let mut filter = req.machine_sel.validate_machines_filter();
+        let mut jobs = Vec::new();
         for m in machs.iter().filter(|m| !m.is_shutdown()).filter(|m| filter(&m.desc)) {
             let (snd, recv) = oneshot::channel();
             let id = self.id_cnt.fetch_add(1, Ordering::Relaxed);
             {
                 self.jobs.lock().unwrap().insert(id, snd);
             }
+            jobs.push((m.desc.uname.nodename.clone(), id));
             m.jobs.send(JobDispatchMsg { id, dispatch: JobDispatch { working_dir: req.working_dir.clone(), exec: req.exec.clone() } }).await?;
             js.spawn(recv);
         }
 
-        let mut ret = Vec::with_capacity(js.len());
-        while let Some(done) = js.join_next().await {
-            ret.push(done??);
+        Ok((jobs, JobResults { js }))
+    }
+
+    async fn run_job(&self, req: &JobDescription) -> Result<Vec<JobDone>> {
+        let (v, mut results) = self.start_jobs(req).await?;
+        let mut ret = Vec::with_capacity(v.len());
+        while let Some(res) = results.next().await {
+            ret.push(res?);
         }
         Ok(ret)
     }
 }
+
+struct JobResults {
+    js: JoinSet<Result<JobDone, oneshot::error::RecvError>>
+}
+
+impl JobResults {
+    pub async fn next(&mut self) -> Option<Result<JobDone>> {
+        let res = self.js.join_next().await?;
+        match res {
+            Ok(Ok(x)) => Some(Ok(x)),
+            Ok(Err(e)) => Some(Err(e.into())),
+            Err(e) => Some(Err(e.into())),
+        }
+    }
+}
+
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -225,7 +250,7 @@ async fn main() -> Result<()> {
 
 
 
-    let _ = crypto::aws_lc_rs::default_provider().install_default();
+    crypto::aws_lc_rs::default_provider().install_default().ok().context("failed to install aws_lc_rs crypto provider")?;
 
     let config = make_config(opts)?;
     let acceptor = TlsAcceptor::from(config);
