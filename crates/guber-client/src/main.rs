@@ -2,7 +2,6 @@ use std::{ffi::OsStr, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use guber_wire::{ClientMsg, ServerMsg, machine::MachineDescState};
-use log::debug;
 use tokio::{io::{AsyncWriteExt, split}, net::TcpStream, sync::mpsc, time::Instant};
 use tokio_rustls::{TlsConnector, rustls::{self, RootCertStore, pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject}}};
 
@@ -170,7 +169,7 @@ async fn connect_to_gubernator(connector: TlsConnector, addr: &str, domain: &Ser
     let mut rbuf = Vec::new();
     {
         let desc = machine.get_desc().await;
-        debug!("sending machine description: {desc:#?}");
+        log::debug!("sending machine description: {desc:#?}");
         guber_wire::send_msg(&mut stream, &mut rbuf, &desc).await?;
     }
     stream.flush().await?;
@@ -187,9 +186,9 @@ async fn connect_to_gubernator(connector: TlsConnector, addr: &str, domain: &Ser
     // have separate read and write halves to make selecting async safe
     let readhalf = async move {
         loop {
-            let msg = guber_wire::recieve_msg::<_, ServerMsg>(&mut reader, &mut rbuf).await.context("failed to receive message")?;
+            let msg = guber_wire::recieve_msg::<_, ServerMsg>(&mut reader, &mut rbuf).await?;
             if rsnd.send(msg).await.is_err() {
-                return anyhow::Ok(())
+                return std::io::Result::Ok(())
             }
         }
     };
@@ -197,20 +196,28 @@ async fn connect_to_gubernator(connector: TlsConnector, addr: &str, domain: &Ser
     let writehalf = async move {
         let mut buf = Vec::new();
         while let Some(msg) = wrcv.recv().await {
-            guber_wire::send_msg(&mut writer, &mut buf, &msg).await.context("failed to send message")?;
+            guber_wire::send_msg(&mut writer, &mut buf, &msg).await?;
         }
-        anyhow::Ok(())
+        std::io::Result::Ok(())
     };
 
 
     let h1 = tokio::spawn(async move {
         if let Err(e) = readhalf.await {
-            eprintln!("{e:?}")
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                log::error!("Gubernator disconnected");
+            } else {
+                log::error!("Failed to recieve message from server: {e}");
+            }
         }
     });
     let h2 = tokio::spawn(async move {
         if let Err(e) = writehalf.await {
-            eprintln!("{e:?}")
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                log::error!("Gubernator disconnected");
+            } else {
+                log::error!("Failed to send message to server: {e}");
+            }
         }
     });
     let h3 = tokio::spawn(async move {
@@ -219,16 +226,27 @@ async fn connect_to_gubernator(connector: TlsConnector, addr: &str, domain: &Ser
         }
     });
 
+    let a1 = h1.abort_handle();
+    let a2 = h2.abort_handle();
+    let a3 = h3.abort_handle();
+    let abort_all = || {
+        a1.abort();
+        a2.abort();
+        a3.abort();
+    };
+    tokio::select! {
+        _ = h1 => { abort_all() },
+        _ = h2 => { abort_all() },
+        _ = h3 => { abort_all() },
+    }
 
-    let (r1, r2, r3) = tokio::join!(h1, h2, h3);
-
-    r3.or(r2).or(r1).context("error joining")
+    Ok(())
 }
 
 async fn heartbeat(machine: MachineDescState, outgoing: mpsc::Sender<ClientMsg>) {
     let mut status = machine.get_status().await;
     loop {
-        debug!("sending status: {status:.2?}");
+        log::trace!("sending status: {status:.2?}");
         if outgoing.send(ClientMsg::Status(status)).await.is_err() {
             return
         }
@@ -252,8 +270,6 @@ async fn scheduler(mut incoming: mpsc::Receiver<ServerMsg>, outgoing: mpsc::Send
                         },
                     };
 
-                    // FIXME: having no exit code (after failed job) seems to put us in a bad
-                    // state.
                     snd.send(ClientMsg::JobDone { id, success, code }).await
                 });
             },

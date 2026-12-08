@@ -11,6 +11,7 @@ pub enum ClientMsg {
     JobDone {
         id: u64,
         success: bool,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
         code: Option<u8>,
     },
     Status(MachineStatus),
@@ -87,6 +88,40 @@ mod tests {
                 id: 123,
                 success: true,
                 code: Some(0)
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn msg_roundtrip_client_no_code() {
+        let (read_half, write_half) = tokio::io::simplex(5);
+        let ((), msg) = tokio::join!(
+            async move {
+                send_msg(
+                    write_half,
+                    &mut Vec::new(),
+                    &ClientMsg::JobDone {
+                        id: 123,
+                        success: false,
+                        code: None,
+                    },
+                )
+                .await
+                .unwrap();
+            },
+            async move {
+                recieve_msg::<_, ClientMsg>(read_half, &mut Vec::new())
+                    .await
+                    .unwrap()
+            }
+        );
+
+        assert_matches!(
+            msg,
+            ClientMsg::JobDone {
+                id: 123,
+                success: false,
+                code: None
             }
         );
     }

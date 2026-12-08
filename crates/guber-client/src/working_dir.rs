@@ -12,6 +12,9 @@ use crate::ssh2_async::{SessionAsync, SftpAsync};
 
 
 pub async fn populate_dir(dest: &Path, contents: &[DirContents]) -> Result<()> {
+    if !contents.is_empty() {
+        log::debug!("downloading {} directories", contents.len());
+    }
     let mut js = tokio::task::JoinSet::<Result<()>>::new();
 
     let dest = Arc::from(dest);
@@ -22,6 +25,9 @@ pub async fn populate_dir(dest: &Path, contents: &[DirContents]) -> Result<()> {
 
     while let Some(res) = js.join_next().await {
         res??
+    }
+    if !contents.is_empty() {
+        log::debug!("successfully downloaded {} directories", contents.len());
     }
     Ok(())
 }
@@ -122,7 +128,7 @@ async fn download_sftp_dir(dest: &Path, src: &str) -> Result<()> {
 
 
 async fn sftp_copy_dir(sftp: Arc<SftpAsync>, remote_root: Arc<PathBuf>, dest: PathBuf) -> Result<()> {
-    log::trace!("copying {}: {}/* -> {}/", tokio::task::id(), remote_root.display(), dest.display());
+    // log::trace!("copying {}/* -> {}/", remote_root.display(), dest.display());
     // for whatever reason, this does appear to be necessary
     fn create_sftp_copy_dir(sftp: Arc<SftpAsync>, remote_root: Arc<PathBuf>, dest: PathBuf) -> impl Future<Output = Result<()>> + Send {
         sftp_copy_dir(sftp, remote_root, dest)
@@ -149,11 +155,10 @@ async fn sftp_copy_dir(sftp: Arc<SftpAsync>, remote_root: Arc<PathBuf>, dest: Pa
                 let dest = dest.join(&filename);
                 let sftp = Arc::clone(&sftp);
                 let mut remote_root = Arc::clone(&remote_root);
-                let id = tokio::task::id();
                 js.spawn(async move {
                     let fullpath = Arc::make_mut(&mut remote_root);
                     fullpath.push(&filename);
-                    log::trace!("filecp {}: {} -> {}", id, fullpath.display(), dest.display());
+                    log::trace!("sftp cp {} -> {}", fullpath.display(), dest.display());
                     let mut file = sftp.open(&*fullpath).await.with_context(|| format!("failed to open sftp file {}", fullpath.display()))?;
                     let mut dest = tokio::fs::OpenOptions::new().write(true).create_new(true).open(&dest).await.with_context(|| format!("failed to create new local file {}", dest.display()))?;
                     tokio::io::copy(&mut file, &mut dest).await.with_context(|| format!("failed to download sftp file {}", fullpath.display()))?;

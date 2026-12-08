@@ -10,7 +10,7 @@ use guber_wire::{
     protocol::ClientMsg,
     sel_expr::MachineSel,
 };
-use log::debug;
+use log::{debug, info, trace};
 use tokio::{io::split, net::TcpListener, sync::oneshot, task::JoinSet, time::Instant};
 use tokio_rustls::{
     TlsAcceptor,
@@ -356,11 +356,17 @@ async fn main() -> Result<()> {
                 // send a message to close the other half when we return from this block
                 let _guard = DropGuard::<tokio::task::AbortHandle, _>::new(send_task, |hdl| hdl.abort());
                 loop {
+                    let nodename = &*rclient.desc.uname.nodename;
+
                     let msg = guber_wire::recieve_msg(&mut reader, &mut buf).await;
                     let msg: ClientMsg = match msg {
                         Ok(msg) => msg,
                         Err(e) => {
-                            log::error!("Failed to recieve message from client: {e}");
+                            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                                log::info!("Node {nodename} disconnected");
+                            } else {
+                                log::error!("Failed to recieve message from client: {e}");
+                            }
 
                             rclient.mstate.lock().unwrap().shutdown = Some(SystemTime::now());
 
@@ -369,8 +375,8 @@ async fn main() -> Result<()> {
                         }
                     };
 
-                    let nodename = &*rclient.desc.uname.nodename;
                     let name = format_args!("{nodename} ({})", rclient.addr);
+
                     match msg {
                         ClientMsg::JobDone { id, success, code } => {
                             debug!("job {id} finished on {name}: success={success} code={code:?}");
@@ -385,14 +391,14 @@ async fn main() -> Result<()> {
                             rclient.mstate.lock().unwrap().last_heard_from = Instant::now();
                         }
                         ClientMsg::Status(machine_status) => {
-                            debug!("status update from {name}: {machine_status:.3?}");
+                            trace!("status update from {name}: {machine_status:.3?}");
                             let mut lock = rclient.mstate.lock().unwrap();
                             lock.status = machine_status;
                             lock.last_heard_from = Instant::now();
                         }
                         ClientMsg::Shutdown => {
                             let now = SystemTime::now();
-                            debug!("status update from {name}: shutting down at {now:?}");
+                            info!("status update from {name}: shutting down at {now:?}");
                             let mut lock = rclient.mstate.lock().unwrap();
                             lock.last_heard_from = Instant::now();
                             lock.shutdown = Some(now);

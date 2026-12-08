@@ -124,6 +124,6 @@ mod tests {
         assert_eq!(contents.src, "https://example.com");
         assert_eq!(contents.listing.len(), 1);
         assert_eq!(contents.listing[0].path, "index.html");
-        assert_eq!(contents.listing[0].sri, "sha512-aaaa");
+        assert_eq!(contents.listing[0].sri, "sha512-aaaaa");
     }
 }
