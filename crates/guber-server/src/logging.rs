@@ -1,11 +1,8 @@
 use std::sync::OnceLock;
 
-
-
 struct Logger {
-    filter: log::LevelFilter
+    filter: log::LevelFilter,
 }
-
 
 impl log::Log for Logger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
@@ -14,7 +11,7 @@ impl log::Log for Logger {
 
     fn log(&self, record: &log::Record) {
         if !self.enabled(record.metadata()) {
-            return
+            return;
         }
         let level = record.level();
         let target = record.target();
@@ -29,13 +26,16 @@ impl log::Log for Logger {
         eprintln!("{level} [{target}]: {msg}", msg = record.args());
     }
 
-    fn flush(&self) { }
+    fn flush(&self) {}
 }
 
 pub fn enable_logging(level: log::LevelFilter) {
     static LOGGER: OnceLock<Logger> = OnceLock::new();
 
-    LOGGER.set(Logger { filter: level }).ok().expect("already set logger");
+    LOGGER
+        .set(Logger { filter: level })
+        .ok()
+        .expect("already set logger");
     let logger = LOGGER.get().unwrap();
 
     log::set_max_level(level);

@@ -10,6 +10,8 @@ use crate::job::SystemInterface;
 
 mod logging;
 mod job;
+mod working_dir;
+mod ssh2_async;
 
 fn options() -> getopts::Options {
     let mut o = getopts::Options::new();
@@ -245,11 +247,13 @@ async fn scheduler(mut incoming: mpsc::Receiver<ServerMsg>, outgoing: mpsc::Send
                     let (success, code) = match job::run_job(&sysif, id, dispatch).await {
                         Ok(x) => x,
                         Err(e) => {
-                            eprintln!("failed to run job {id}: {e:?}");
+                            log::error!("failed to run job {id}: {e:?}");
                             (false, None)
                         },
                     };
 
+                    // FIXME: having no exit code (after failed job) seems to put us in a bad
+                    // state.
                     snd.send(ClientMsg::JobDone { id, success, code }).await
                 });
             },

@@ -1,10 +1,15 @@
 use std::{
-    collections::BTreeMap, ffi::OsStr, net::SocketAddr, path::PathBuf, sync::{Arc, atomic::*}, time::{Duration, SystemTime}
+    collections::BTreeMap, ffi::OsStr, mem::DropGuard, net::SocketAddr, path::PathBuf, sync::{Arc, atomic::*}, time::{Duration, SystemTime},
 };
 
-
 use anyhow::{Context, Result};
-use guber_wire::{ServerMsg, job_req::{Exec, JobDescription, JobDispatch, WorkingDir}, machine::{MachineDesc, MachineStatus}, protocol::ClientMsg, sel_expr::MachineSel};
+use guber_wire::{
+    ServerMsg,
+    job_req::{DirContents, Exec, JobDescription, JobDispatch, WorkingDir},
+    machine::{MachineDesc, MachineStatus},
+    protocol::ClientMsg,
+    sel_expr::MachineSel,
+};
 use log::debug;
 use tokio::{io::split, net::TcpListener, sync::oneshot, task::JoinSet, time::Instant};
 use tokio_rustls::{
@@ -13,7 +18,7 @@ use tokio_rustls::{
         self, RootCertStore, ServerConfig,
         crypto::{self, CryptoProvider},
         pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
-        server::WebPkiClientVerifier
+        server::WebPkiClientVerifier,
     },
 };
 
@@ -54,9 +59,16 @@ where
     // LevelFilter doesn't expose it's `from_usize` but it does let us easily do so through its
     // iterator
     let verbose = (1 + opts.opt_count("verbose")).saturating_sub(opts.opt_count("quiet"));
-    let verbose = log::LevelFilter::iter().find(|&l| l as usize == verbose).unwrap_or(log::LevelFilter::Trace);
+    let verbose = log::LevelFilter::iter()
+        .find(|&l| l as usize == verbose)
+        .unwrap_or(log::LevelFilter::Trace);
 
-    Ok(Some(Opts { addr, cert, key, verbose }))
+    Ok(Some(Opts {
+        addr,
+        cert,
+        key,
+        verbose,
+    }))
 }
 
 #[cold]
@@ -173,12 +185,10 @@ impl State {
     }
 
     fn send_done(&self, id: u64, done: JobDone) {
-        let ch = {
-            self.jobs.lock().unwrap().remove(&id)
-        };
+        let ch = { self.jobs.lock().unwrap().remove(&id) };
         let Some(ch) = ch else {
             // TODO: should I warn here?
-            return
+            return;
         };
         let _ = ch.send(done);
     }
@@ -190,14 +200,27 @@ impl State {
         let mut js = tokio::task::JoinSet::new();
         let mut filter = req.machine_sel.validate_machines_filter();
         let mut jobs = Vec::new();
-        for m in machs.iter().filter(|m| !m.is_shutdown()).filter(|m| filter(&m.desc)) {
+        for m in machs
+            .iter()
+            .filter(|m| !m.is_shutdown())
+            .filter(|m| filter(&m.desc))
+        {
             let (snd, recv) = oneshot::channel();
             let id = self.id_cnt.fetch_add(1, Ordering::Relaxed);
             {
                 self.jobs.lock().unwrap().insert(id, snd);
             }
             jobs.push((m.desc.uname.nodename.clone(), id));
-            m.jobs.send(JobDispatchMsg { id, dispatch: JobDispatch { working_dir: req.working_dir.clone(), exec: req.exec.clone() } }).await?;
+            m.jobs
+                .send(JobDispatchMsg {
+                    id,
+                    dispatch: JobDispatch {
+                        dir_contents: req.dir_contents.clone(),
+                        working_dir: req.working_dir.clone(),
+                        exec: req.exec.clone(),
+                    },
+                })
+                .await?;
             js.spawn(recv);
         }
 
@@ -215,7 +238,7 @@ impl State {
 }
 
 struct JobResults {
-    js: JoinSet<Result<JobDone, oneshot::error::RecvError>>
+    js: JoinSet<Result<JobDone, oneshot::error::RecvError>>,
 }
 
 impl JobResults {
@@ -228,7 +251,6 @@ impl JobResults {
         }
     }
 }
-
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -248,9 +270,10 @@ async fn main() -> Result<()> {
 
     logging::enable_logging(verbose);
 
-
-
-    crypto::aws_lc_rs::default_provider().install_default().ok().context("failed to install aws_lc_rs crypto provider")?;
+    crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .ok()
+        .context("failed to install aws_lc_rs crypto provider")?;
 
     let config = make_config(opts)?;
     let acceptor = TlsAcceptor::from(config);
@@ -268,12 +291,14 @@ async fn main() -> Result<()> {
 
         let fut = async move {
             let mut buf = Vec::with_capacity(4080);
-            let stream = acceptor.accept(stream).await.map_err(|e| 
-                match e.downcast::<rustls::Error>() {
+            let stream = acceptor
+                .accept(stream)
+                .await
+                .map_err(|e| match e.downcast::<rustls::Error>() {
                     Ok(e) => anyhow::Error::from(e),
                     Err(e) => e.into(),
-                }
-            ).context("failed to establish tls connection")?;
+                })
+                .context("failed to establish tls connection")?;
             let (mut reader, mut writer) = split(stream);
             let desc = guber_wire::recieve_msg::<_, MachineDesc>(&mut reader, &mut buf).await?;
             let (j_snd, mut j_rcv) = tokio::sync::mpsc::channel(32);
@@ -292,41 +317,56 @@ async fn main() -> Result<()> {
             let rclient = Arc::clone(&client);
 
             let sstate = Arc::clone(&state);
-            tokio::spawn(async move {
+            let (abort_rcv_snd, abort_rcv_rcv) = tokio::sync::oneshot::channel::<tokio::task::AbortHandle>();
+            let send_task = tokio::spawn(async move {
+                let Ok(abort_handle) = abort_rcv_rcv.await else {
+                    // pretty unlikely to happen, methinks
+                    // not worth worrying about
+                    return
+                };
+                // close the other half when we return from this block
+                let _guard = DropGuard::new(abort_handle, |hdl| hdl.abort());
+
                 let mut buf = Vec::new();
                 while let Some(JobDispatchMsg { id, dispatch }) = j_rcv.recv().await {
-                    let msg = ServerMsg::Job { 
-                        id,
-                        dispatch
-                    };
+                    let msg = ServerMsg::Job { id, dispatch };
                     if let Err(e) = guber_wire::send_msg(&mut writer, &mut buf, &msg).await {
-                        eprintln!("{e}");
+                        log::error!("{e}");
 
                         // try to record that we're not getting anything more here
                         // TODO: this isn't quite right...
-                        sstate.send_done(id, JobDone { success: false, code: None, nodename: client.desc.uname.nodename.clone() });
+                        sstate.send_done(
+                            id,
+                            JobDone {
+                                success: false,
+                                code: None,
+                                nodename: client.desc.uname.nodename.clone(),
+                            },
+                        );
 
                         // hard to recover here
-                        break
+                        break;
                     }
                     client.mstate.lock().unwrap().last_heard_from = Instant::now();
                 }
-            });
+            }).abort_handle();
 
-            tokio::spawn(async move {
+            let rcv_task = tokio::spawn(async move {
                 let mut buf = Vec::new();
+                // send a message to close the other half when we return from this block
+                let _guard = DropGuard::<tokio::task::AbortHandle, _>::new(send_task, |hdl| hdl.abort());
                 loop {
                     let msg = guber_wire::recieve_msg(&mut reader, &mut buf).await;
                     let msg: ClientMsg = match msg {
                         Ok(msg) => msg,
                         Err(e) => {
-                            eprintln!("{e}");
+                            log::error!("Failed to recieve message from client: {e}");
 
                             rclient.mstate.lock().unwrap().shutdown = Some(SystemTime::now());
 
                             // hard to recover here
-                            return
-                        },
+                            return;
+                        }
                     };
 
                     let nodename = &*rclient.desc.uname.nodename;
@@ -334,47 +374,58 @@ async fn main() -> Result<()> {
                     match msg {
                         ClientMsg::JobDone { id, success, code } => {
                             debug!("job {id} finished on {name}: success={success} code={code:?}");
-                            state.send_done(id, JobDone { success, code, nodename: nodename.into() });
+                            state.send_done(
+                                id,
+                                JobDone {
+                                    success,
+                                    code,
+                                    nodename: nodename.into(),
+                                },
+                            );
                             rclient.mstate.lock().unwrap().last_heard_from = Instant::now();
-                        },
+                        }
                         ClientMsg::Status(machine_status) => {
                             debug!("status update from {name}: {machine_status:.3?}");
                             let mut lock = rclient.mstate.lock().unwrap();
                             lock.status = machine_status;
                             lock.last_heard_from = Instant::now();
-                        },
+                        }
                         ClientMsg::Shutdown => {
                             let now = SystemTime::now();
                             debug!("status update from {name}: shutting down at {now:?}");
                             let mut lock = rclient.mstate.lock().unwrap();
                             lock.last_heard_from = Instant::now();
                             lock.shutdown = Some(now);
-                        },
+                        }
                     }
                 }
             });
+            let _ = abort_rcv_snd.send(rcv_task.abort_handle());
 
             Ok(()) as anyhow::Result<()>
         };
 
         tokio::spawn(async move {
             if let Err(e) = fut.await {
-                eprintln!("{e:?}");
+                log::error!("{e:?}");
             }
         });
     }
 }
 
-
 async fn run_test_jobs(state: Arc<State>) {
     tokio::time::sleep(Duration::from_secs(1)).await;
 
-    let job = JobDescription { 
+    let job = JobDescription {
         machine_sel: MachineSel::single_node(["marisa", "reimu"]),
-        working_dir: WorkingDir::Home,
-        exec: Exec::bash_script("sleep 3")
+        working_dir: WorkingDir::Tempdir,
+        exec: Exec::bash_script("ls public"),
+        dir_contents: vec![
+            // ip is on my pre-existing mesh network
+            DirContents { name: "public".into(), src: "sftp://pi@192.168.100.9/public".into(), listing: vec![] }
+        ],
     };
     let res = state.run_job(&job).await;
 
-    let _ = eprintln!("{res:?}");
+    let _ = eprintln!("JOB RESULT: {res:?}");
 }

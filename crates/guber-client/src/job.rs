@@ -85,10 +85,9 @@ pub async fn run_job(sif: &SystemInterface, id: u64, dispatch: JobDispatch) -> R
     let JobDispatch {
         working_dir,
         exec,
+        dir_contents,
     } = dispatch;
 
-    let permit = sif.job_removed_sem.acquire().await?;
-    let mut job_stream = sif.mgr.receive_job_removed().await.context("failed to subscribe to JobRemoved")?;
 
     let unit_name = format!("gubernator_job-{id}.service");
 
@@ -118,6 +117,11 @@ pub async fn run_job(sif: &SystemInterface, id: u64, dispatch: JobDispatch) -> R
             "~"
         },
     };
+
+    crate::working_dir::populate_dir(working_dir.as_ref(), &dir_contents).await.context("failed to populate initial contents")?;
+
+    let permit = sif.job_removed_sem.acquire().await?;
+    let mut job_stream = sif.mgr.receive_job_removed().await.context("failed to subscribe to JobRemoved")?;
 
     // enclose all of this in an async block so we can be sure to call async drop on the job
     // stream.
