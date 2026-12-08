@@ -62,7 +62,8 @@ async fn download_sftp_dir(dest: &Path, src: &str) -> Result<()> {
     let sess = Session::new().context("failed to create ssh2 session")?;
     // log::info!("downloading sftp directory from {host} ({host_addr})");
     let stream = tokio::net::TcpStream::connect(host_addr).await.with_context(|| format!("failed to connect to {host_addr:?}"))?;
-    let mut sess = SessionAsync::new(sess, stream);
+    let stream = stream.into_std().expect("convert stream to std");
+    let mut sess = SessionAsync::new(sess, stream).context("failed to init async session")?;
     // sess.trace(ssh2::TraceFlags::all());
 
     sess.handshake().await.context("handshake failed")?;

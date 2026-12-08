@@ -1,592 +1,93 @@
 //! async wrappers around the ssh2 crate
 //!
-//! This is horribly over engineered and I wish I just spawned a thread, but it's all written now
+//! Currently it just spawns a blocking task for every object
 
 use std::{
-    borrow::Borrow,
-    ffi::{c_int, c_void},
-    mem::{DropGuard, ManuallyDrop},
+    any::Any,
+    net::TcpStream,
     os::fd::AsRawFd,
     path::{Path, PathBuf},
-    pin::{self, Pin},
-    ptr::NonNull,
+    pin::Pin,
     sync::Arc,
     task::{ready, Poll},
 };
 
 use ssh2::{libssh2_sys as raw, OpenFlags, Session, Sftp};
 use tokio::{
-    io::{AsyncRead, AsyncWrite, Interest},
-    net::TcpStream,
-    sync::{OwnedSemaphorePermit, Semaphore},
+    io::{AsyncRead, AsyncWrite},
+    sync::{mpsc, oneshot},
 };
-use tokio_util::sync::PollSemaphore;
 
-type StdMutex<T> = std::sync::Mutex<T>;
+type SendMsg<T> = Box<dyn FnOnce(&mut T) + Send + Sync>;
 
-const AIRBAG_MAGIC: u64 = 0xDEADBEAF;
+type SendMsgSession = SendMsg<Session>;
+type SendMsgSftp = SendMsg<Sftp>;
+type SendMsgFile = SendMsg<ssh2::File>;
 
-#[repr(transparent)]
-#[derive(Debug, Clone, Copy)]
-struct SessionPtr(NonNull<raw::LIBSSH2_SESSION>);
-
-// these are *not* sound, but we need this to make futures send. ssh2 synchronizes all accesses and
-// this is used as an optimization
-unsafe impl Send for SessionPtr {}
-unsafe impl Sync for SessionPtr {}
-
-/// a little bit of extra backup safety in case the ssh2 crate itself overwrites the abstract
-/// pointer (as it does in userauth_keyboard_interactive). It will (likely) crash hard if ssh2 calls its
-/// function on the airbag and we will hopefully notice if it's the other way around
-///
-// side NOTE: I think ssh2's impl of userauth_keyboard_interactive is bad (though maybe not
-// unsound as it can't handle dyn impl of KeyboardInteractivePrompt)
-#[repr(C)]
-struct Airbag<T> {
-    /// always `0xDEADBEAF`
-    magic: u64,
-    val: T,
-}
-
-/// derived from the ssh2 private function with the same name, I need it to properly use tokio tcp
-/// streams
-unsafe fn with_abstract<R, T, F: FnOnce() -> R>(
-    sess: *mut raw::LIBSSH2_SESSION,
-    new_value: &mut T,
-    f: F,
-) -> R {
-    let abstrakt = unsafe { raw::libssh2_session_abstract(sess) };
-    let old_value = unsafe { *abstrakt };
-    unsafe { *abstrakt = (&raw mut *new_value).cast() };
-    let _guard = DropGuard::new((), |()| {
-        unsafe { *abstrakt = old_value };
+fn run_subsystem<T: Send + 'static, Extra: Send + 'static>(
+    mut main: T,
+    extra: Extra,
+) -> mpsc::Sender<SendMsg<T>> {
+    let (snd, mut rcv) = mpsc::channel::<SendMsg<T>>(3);
+    tokio::task::spawn_blocking(move || {
+        let _extra = extra;
+        while let Some(msg) = rcv.blocking_recv() {
+            let now = std::time::Instant::now();
+            msg(&mut main);
+            let delay = std::time::Duration::from_secs(0);
+            if let Some(remain) = delay.checked_sub(now.elapsed()) {
+                std::thread::sleep(remain);
+            }
+        }
     });
-
-    f()
-}
-
-/// we're in a bit of a pickle since we need to use [`TcpStream::ready`] but we can't name that
-/// future
-trait StreamReady: Send + Sync {
-    fn poll_ready(self: Pin<&mut Self>, cx: &mut std::task::Context) -> Poll<std::io::Result<()>>;
-}
-
-fn make_stream_ready(stream: &TcpStream, interest: Interest) -> impl StreamReady {
-    StreamReadyData {
-        func: move || async move {
-            loop {
-                match stream.ready(interest).await {
-                    Ok(s) if s.is_empty() => continue,
-                    Ok(_) => return Ok(()),
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e),
-                }
-            }
-        },
-        fut: None,
-    }
-}
-
-fn make_stream_ready_static(
-    session: &Arc<SessionAsync>,
-    interest: Interest,
-) -> impl StreamReady + 'static {
-    let session = Arc::clone(session);
-    StreamReadyData {
-        func: move || {
-            let session = Arc::clone(&session);
-            async move {
-                loop {
-                    match session.stream.ready(interest).await {
-                        Ok(s) if s.is_empty() => continue,
-                        Ok(_) => return Ok(()),
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
-        },
-        fut: None,
-    }
-}
-
-struct StreamReadyData<Func, Fut> {
-    func: Func,
-    fut: Option<Fut>,
-}
-
-impl<Func, Fut> StreamReady for StreamReadyData<Func, Fut>
-where
-    Func: Send + Sync,
-    Func: Fn() -> Fut,
-    Fut: Future<Output = std::io::Result<()>> + Send + Sync,
-{
-    fn poll_ready(self: Pin<&mut Self>, cx: &mut std::task::Context) -> Poll<std::io::Result<()>> {
-        let inner = unsafe { self.get_unchecked_mut() };
-        let fut = inner.fut.get_or_insert_with(|| (inner.func)());
-        let mut fut = unsafe { Pin::new_unchecked(fut) };
-        match fut.as_mut().poll(cx) {
-            res @ Poll::Ready(_) => {
-                // surely this is correct right? that fut is neither moved nor has the possibility
-                // of double free?
-                inner.fut = None;
-                res
-            }
-            res @ Poll::Pending => res,
-        }
-    }
-}
-
-struct StreamAbstract<'a, 'b> {
-    stream: &'a TcpStream,
-    readable: Pin<&'a mut dyn StreamReady>,
-    writable: Pin<&'a mut dyn StreamReady>,
-    cx: &'a mut std::task::Context<'b>,
-    /// needed to ensure the callbacks were actually called and stashed a waker
-    scheduled_waker: u64,
-}
-
-// the libssh2 version that we get is doesn't have autogenerated headers, so I have to declare some
-// of this myself
-unsafe extern "C" fn recv_callback(
-    socket: raw::libssh2_socket_t,
-    buffer: *mut c_void,
-    len: usize,
-    _flags: c_int,
-    abstrakt: *mut *mut c_void,
-) -> isize {
-    // log::trace!("recv_callback with buffer [u8; {len}]");
-    let airbag = unsafe { (*abstrakt).cast::<Airbag<StreamAbstract>>() };
-
-    if airbag.is_null() {
-        // I don't think this should happen, but this way it matches send_callback
-        log::error!(
-            "ssh2 recv callback called without our callbacks on task {:}",
-            tokio::task::id()
-        );
-        log::debug!("{}", std::backtrace::Backtrace::force_capture());
-
-        // TODO: should I fallback to normal recv?
-        return -1;
-    }
-
-    unsafe { assert_eq!((*airbag).magic, AIRBAG_MAGIC) }
-
-    let inner = unsafe { &mut (*airbag).val };
-
-    if socket == 0 {
-        // I don't know why but this appears to actually happen?
-        // return -1
-    } else {
-        debug_assert_eq!(socket, inner.stream.as_raw_fd());
-    }
-
-    let len = len.min(isize::MAX as usize);
-    // we don't know that this is initialized
-    // TODO: replace this with a type that can utilize try_read_buf (which doesn't need the init)
-    unsafe { buffer.cast::<u8>().write_bytes(0, len) };
-    let buf = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), len) };
-    loop {
-        match inner.readable.as_mut().poll_ready(inner.cx) {
-            Poll::Ready(Ok(())) => (),
-            Poll::Ready(Err(e)) => {
-                log::debug!("error in recv (poll ready): {e}");
-                return -1;
-            }
-            // verified default impl wants libc EAGAIN
-            // apparently (according to that default impl), solaris and hp-ux might return
-            // enoent on the first call to recv??
-            Poll::Pending => {
-                inner.scheduled_waker += 1;
-                return -libc::EAGAIN as isize;
-            }
-        }
-
-        // we are "incorrectly" relying on soundness of try_read, but uhh
-        match inner.stream.try_read(buf) {
-            Ok(amt) => {
-                // log::trace!("\tfilled {amt}");
-
-                // we truncated the size above
-                return amt as isize;
-            }
-
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                // this shouldn't happen but just roll with it
-                continue;
-            }
-            // we have to continue on interrupted rather than returning eagain to make sure we
-            // actually stash a waker
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                log::debug!("error in recv (write): {e}");
-                return -1;
-            }
-        }
-    }
-}
-
-unsafe extern "C" fn send_callback(
-    socket: raw::libssh2_socket_t,
-    buffer: *const c_void,
-    len: usize,
-    _flags: c_int,
-    abstrakt: *mut *mut c_void,
-) -> isize {
-    // log::trace!("send_callback with buffer [u8; {len}]");
-    let airbag = unsafe { (*abstrakt).cast::<Airbag<StreamAbstract>>() };
-
-    if airbag.is_null() {
-        // may happen in drop
-        log::error!("ssh2 send callback called without our callbacks");
-        log::debug!("{}", std::backtrace::Backtrace::force_capture());
-        return -1;
-    }
-
-    unsafe { assert_eq!((*airbag).magic, AIRBAG_MAGIC) }
-
-    let inner = unsafe { &mut (*airbag).val };
-
-    if socket == 0 {
-        // I don't know why but this appears to actually happen?
-        // return -1
-    } else {
-        debug_assert_eq!(socket, inner.stream.as_raw_fd());
-    }
-
-    let len = len.min(isize::MAX as usize);
-    let buf = unsafe { std::slice::from_raw_parts(buffer.cast::<u8>(), len) };
-
-    loop {
-        match inner.writable.as_mut().poll_ready(inner.cx) {
-            Poll::Ready(Ok(())) => (),
-            Poll::Ready(Err(e)) => {
-                log::debug!("error in send (poll ready): {e}");
-                return -1;
-            }
-
-            // verified default impl wants libc EAGAIN
-            Poll::Pending => {
-                inner.scheduled_waker += 1;
-                return -libc::EAGAIN as isize;
-            }
-        }
-
-        // we are "incorrectly" relying on soundness of try_write, but uhh
-        match inner.stream.try_write(buf) {
-            Ok(amt) => {
-                // log::trace!("\twrote {amt}");
-
-                // we truncated the size above
-                return amt as isize;
-            }
-
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                // this shouldn't happen but just roll with it
-                continue;
-            }
-            // we have to continue on interrupted rather than returning eagain to make sure we
-            // actually stash a waker
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                log::debug!("error in send (write): {e}");
-                return -1;
-            }
-        }
-    }
-}
-
-// HACK: since libssh2_sys is not autogenerated, it's missing some functions we need
-// TODO: I should really write a patch
-type CallbackGeneric = unsafe extern "C" fn();
-const CALLBACK_SEND: c_int = 5;
-const CALLBACK_RECV: c_int = 6;
-unsafe extern "C" {
-    fn libssh2_session_callback_set2(
-        session: *mut raw::LIBSSH2_SESSION,
-        cbtype: c_int,
-        callback: Option<CallbackGeneric>,
-    );
+    snd
 }
 
 /// async wrapper to [`ssh2::Session`]
 pub struct SessionAsync {
-    sess_raw: SessionPtr,
-    sess: ManuallyDrop<Session>,
-    stream: ManuallyDrop<TcpStream>,
-    // we may be able to get away from needing to lock ourselves, but it involves annoyances that
-    // aren't worth dealing with right now.
-    mux: StdMutex<()>,
-}
-
-trait IsWouldBlock: std::error::Error {
-    fn is_would_block(&self) -> bool;
-}
-
-impl IsWouldBlock for ssh2::Error {
-    fn is_would_block(&self) -> bool {
-        matches!(self.code(), ssh2::ErrorCode::Session(code) if code == raw::LIBSSH2_ERROR_EAGAIN )
-    }
-}
-
-impl IsWouldBlock for std::io::Error {
-    fn is_would_block(&self) -> bool {
-        self.kind() == std::io::ErrorKind::WouldBlock
-    }
+    ch: mpsc::Sender<SendMsgSession>,
 }
 
 impl SessionAsync {
-    pub fn new(mut sess: Session, stream: TcpStream) -> Self {
-        sess.set_blocking(false);
+    pub fn new(mut sess: Session, stream: TcpStream) -> std::io::Result<Self> {
+        stream.set_nonblocking(false)?;
         sess.set_tcp_stream(stream.as_raw_fd());
-        let sess_raw = NonNull::new(&raw mut *sess.raw()).unwrap();
-        {
-            let recv: unsafe extern "C" fn(_, _, _, _, _) -> _ = recv_callback;
-            unsafe {
-                libssh2_session_callback_set2(
-                    sess_raw.as_ptr(),
-                    CALLBACK_RECV,
-                    Some(std::mem::transmute::<_, CallbackGeneric>(recv)),
-                )
-            }
-        }
-        {
-            let send: unsafe extern "C" fn(_, _, _, _, _) -> _ = send_callback;
-            unsafe {
-                libssh2_session_callback_set2(
-                    sess_raw.as_ptr(),
-                    CALLBACK_SEND,
-                    Some(std::mem::transmute::<_, CallbackGeneric>(send)),
-                )
-            }
-        }
-        let sess_raw = SessionPtr(sess_raw);
-        Self {
-            mux: StdMutex::new(()),
-            sess_raw,
-            sess: ManuallyDrop::new(sess),
-            stream: ManuallyDrop::new(stream),
-        }
+        let ch = run_subsystem(sess, stream);
+        Ok(Self { ch })
     }
 
-    fn poll_func<T, H: Borrow<Session>, E: IsWouldBlock>(
-        sess: &mut H,
-        sess_raw: SessionPtr,
-        stream: &TcpStream,
-        mux: &StdMutex<()>,
-        mut readable: Pin<&mut dyn StreamReady>,
-        mut writable: Pin<&mut dyn StreamReady>,
-        f: &mut impl FnMut(&mut H) -> std::result::Result<T, E>,
-        cx: &mut std::task::Context,
-    ) -> Poll<std::result::Result<T, E>> {
-        let _guard = match mux.lock() {
-            Ok(l) => l,
-            Err(e) => {
-                // I don't think poisoning would generally put us in a bad state, but what do I
-                // know
-                panic!("{e}")
-            }
+    async fn call_ref<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Session) -> R + Send + Sync + 'static,
+    ) -> R {
+        let (snd, rcv) = oneshot::channel();
+        let f = |sess: &mut Session| {
+            let _ = snd.send(f(sess));
         };
-
-        debug_assert!(!(*sess).borrow().is_blocking());
-        loop {
-            let mut airbag = Airbag {
-                magic: AIRBAG_MAGIC,
-                val: StreamAbstract {
-                    stream,
-                    cx,
-                    scheduled_waker: 0,
-                    readable: readable.as_mut(),
-                    writable: writable.as_mut(),
-                },
-            };
-
-            // log::trace!("calling func on {}", tokio::task::id());
-            let res = unsafe { with_abstract(sess_raw.0.as_ptr(), &mut airbag, || f(sess)) };
-            match res {
-                Ok(x) => return Poll::Ready(Ok(x)),
-                // I don't think this is quite right (are errors collapsed into WouldBlock?)
-                Err(e) if e.is_would_block() && airbag.val.scheduled_waker > 0 => {
-                    return Poll::Pending
-                }
-                Err(e) if e.is_would_block() => {
-                    // log::trace!(
-                    //     "poll function returned WouldBlock without any known wakers scheduled on {} (this is attempt {attempt})",
-                    //     tokio::task::id()
-                    // );
-
-                    match (*sess).borrow().block_directions() {
-                        ssh2::BlockDirections::None => log::error!("poll function returned WouldBlock without any wakers and no indication of BlockDirections"),
-                        ssh2::BlockDirections::Inbound => {
-                            // uhh can I handle this error?
-                            if let Err(e) = ready!(readable.as_mut().poll_ready(cx)) {
-                                log::error!("unhandleable error on waiting: {e}")
-                            }
-                        },
-                        ssh2::BlockDirections::Outbound => {
-                            // uhh can I handle this error?
-                            if let Err(e) = ready!(writable.as_mut().poll_ready(cx)) {
-                                log::error!("unhandleable error on waiting: {e}")
-                            }
-                        },
-                        ssh2::BlockDirections::Both => {
-                            // uhh can I handle this error?
-                            if let Err(e) = ready!(readable.as_mut().poll_ready(cx)) {
-                                log::error!("unhandleable error on waiting: {e}")
-                            }
-                            if let Err(e) = ready!(writable.as_mut().poll_ready(cx)) {
-                                log::error!("unhandleable error on waiting: {e}")
-                            }
-                        },
-                    }
-
-                    continue;
-                }
-                Err(e) => return Poll::Ready(Err(e)),
-            }
-        }
+        self.ch.send(Box::new(f)).await.expect("closed");
+        rcv.await.expect("closed")
     }
 
-    /// has this weird signature to be generic over `&` and `&mut` sessions
-    async fn call_inner<T, H: Borrow<Session>>(
-        mut sess: H,
-        sess_raw: SessionPtr,
-        stream: &TcpStream,
-        mux: &StdMutex<()>,
-        mut f: impl FnMut(&mut H) -> std::result::Result<T, ssh2::Error>,
-    ) -> Result<T, ssh2::Error> {
-        let mut readable: Pin<&mut dyn StreamReady> =
-            pin::pin!(make_stream_ready(stream, Interest::READABLE));
-        let mut writable: Pin<&mut dyn StreamReady> =
-            pin::pin!(make_stream_ready(stream, Interest::WRITABLE));
-        std::future::poll_fn(move |cx| {
-            Self::poll_func(
-                &mut sess,
-                sess_raw,
-                stream,
-                mux,
-                readable.as_mut(),
-                writable.as_mut(),
-                &mut f,
-                cx,
-            )
-        })
-        .await
-    }
-
-    fn call_poll<T, E: IsWouldBlock>(
-        &self,
-        readable: Pin<&mut dyn StreamReady>,
-        writable: Pin<&mut dyn StreamReady>,
-        cx: &mut std::task::Context,
-        mut f: impl FnMut(&Session) -> Result<T, E>,
-    ) -> Poll<Result<T, E>> {
-        Self::poll_func(
-            &mut &*self.sess,
-            self.sess_raw,
-            &self.stream,
-            &self.mux,
-            readable,
-            writable,
-            &mut move |h| f(*h),
-            cx,
-        )
-    }
-
-    async fn call_mut<T>(
+    async fn call_mut<R: Send + 'static>(
         &mut self,
-        mut f: impl FnMut(&mut Session) -> std::result::Result<T, ssh2::Error>,
-    ) -> Result<T, ssh2::Error> {
-        Self::call_inner(
-            &mut *self.sess,
-            self.sess_raw,
-            &self.stream,
-            &self.mux,
-            |h| f(*h),
-        )
-        .await
-    }
-
-    async fn call_ref<T>(
-        &self,
-        mut f: impl FnMut(&Session) -> std::result::Result<T, ssh2::Error>,
-    ) -> Result<T, ssh2::Error> {
-        Self::call_inner(&*self.sess, self.sess_raw, &self.stream, &self.mux, move |h| {
-            f(*h)
-        })
-        .await
-    }
-
-    async fn disconnect_nodrop(&mut self) {
-        let (Ok(_) | Err(_)) = self
-            .call_ref(|s| s.disconnect(None, "Connection closed", None))
-            .await;
-    }
-
-    #[expect(dead_code)]
-    #[deprecated = "this requires shenanagins to make work (we need the abstract pointer)"]
-    fn userauth_keyboard_interactive() {
-        unimplemented!("this requires shenanagins to make work")
-    }
-}
-
-impl Drop for SessionAsync {
-    fn drop(&mut self) {
-        let sess_raw = self.sess_raw;
-        let stream = unsafe { ManuallyDrop::take(&mut self.stream) };
-        let sess = unsafe { ManuallyDrop::take(&mut self.sess) };
-        let this = ManuallyDrop::new(SessionAsync {
-            sess_raw,
-            sess: ManuallyDrop::new(sess),
-            stream: ManuallyDrop::new(stream),
-            // this is fine since we have a mutable reference
-            mux: StdMutex::new(()),
-        });
-
-        tokio::task::spawn(async move {
-            let mut this = DropGuard::new(this, |mut this| {
-                this.sess.set_blocking(true);
-
-                // should I put in nop callbacks?
-                let mut sess_raw = this.sess.raw();
-                unsafe { libssh2_session_callback_set2(&raw mut *sess_raw, CALLBACK_RECV, None) }
-                unsafe { libssh2_session_callback_set2(&raw mut *sess_raw, CALLBACK_SEND, None) }
-                drop(sess_raw);
-                unsafe { ManuallyDrop::drop(&mut this.sess) }
-                unsafe { ManuallyDrop::drop(&mut this.stream) }
-            });
-
-            this.disconnect_nodrop().await;
-            // log::debug!("closed connection");
-        });
+        f: impl FnOnce(&mut Session) -> R + Send + Sync + 'static,
+    ) -> R {
+        self.call_ref(f).await
     }
 }
 
 // wrapper methods
 #[allow(dead_code)]
 impl SessionAsync {
-    pub async fn disconnect(self) {
-        let mut this = DropGuard::new(ManuallyDrop::new(self), |mut this| {
-            this.sess.set_blocking(false);
-
-            // should I put in nop callbacks?
-            let mut sess_raw = this.sess.raw();
-            unsafe { libssh2_session_callback_set2(&raw mut *sess_raw, CALLBACK_RECV, None) }
-            unsafe { libssh2_session_callback_set2(&raw mut *sess_raw, CALLBACK_SEND, None) }
-            drop(sess_raw);
-
-            unsafe { ManuallyDrop::drop(&mut this.sess) }
-            unsafe { ManuallyDrop::drop(&mut this.stream) }
-        });
-        Self::disconnect_nodrop(&mut this).await;
-    }
+    pub async fn disconnect(self) {}
 
     pub async fn handshake(&mut self) -> Result<(), ssh2::Error> {
         self.call_mut(|s| s.handshake()).await
     }
 
     pub async fn userauth_agent(&self, username: &str) -> Result<(), ssh2::Error> {
-        self.call_ref(|s| s.userauth_agent(username)).await
+        let username = String::from(username);
+        self.call_ref(move |s| s.userauth_agent(&username)).await
     }
 
     pub async fn userauth_password(
@@ -594,7 +95,9 @@ impl SessionAsync {
         username: &str,
         password: &str,
     ) -> Result<(), ssh2::Error> {
-        self.call_ref(|s| s.userauth_password(username, password))
+        let username = String::from(username);
+        let password = String::from(password);
+        self.call_ref(move |s| s.userauth_password(&username, &password))
             .await
     }
 
@@ -609,40 +112,23 @@ impl SessionAsync {
         pubkey: Option<&Path>,
         privatekey: &Path,
     ) -> Result<(), ssh2::Error> {
-        self.call_ref(|s| s.userauth_pubkey_file(username, pubkey, privatekey, None))
-            .await
-    }
-
-    pub async fn userauth_list(&self, username: &str) -> Result<String, ssh2::Error> {
-        // from a safety perspective, we don't need to make this owned. However, explaining that to
-        // rustc is Hard and so I Don't Want To.
-        self.call_ref(|s| s.auth_methods(username).map(String::from))
-            .await
-    }
-
-    pub async fn userauth_hostbased_file(
-        &self,
-        username: &str,
-        publickey: &Path,
-        privatekey: &Path,
-        hostname: &str,
-        local_username: Option<&str>,
-    ) -> Result<(), ssh2::Error> {
-        self.call_ref(|s| {
-            s.userauth_hostbased_file(
-                username,
-                publickey,
-                privatekey,
-                None,
-                hostname,
-                local_username,
-            )
+        let username = String::from(username);
+        let pubkey = pubkey.map(PathBuf::from);
+        let privatekey = privatekey.to_path_buf();
+        self.call_ref(move |s| {
+            s.userauth_pubkey_file(&username, pubkey.as_deref(), &privatekey, None)
         })
         .await
     }
 
-    pub fn trace(&self, bitmask: ssh2::TraceFlags) {
-        self.sess.trace(bitmask);
+    pub async fn userauth_list(&self, username: &str) -> Result<String, ssh2::Error> {
+        let username = String::from(username);
+        self.call_ref(move |s| s.auth_methods(&username).map(String::from))
+            .await
+    }
+
+    pub async fn trace(&self, bitmask: ssh2::TraceFlags) {
+        self.call_ref(move |s| s.trace(bitmask)).await
     }
 
     /// sets up sftp connection.
@@ -651,31 +137,27 @@ impl SessionAsync {
     /// Arc itself), we also have the tokio tcp stream that is not Clone
     pub async fn sftp(self: Arc<Self>) -> Result<SftpAsync, ssh2::Error> {
         let sftp = self.call_ref(|s| s.sftp()).await?;
-        Ok(SftpAsync {
-            operation_sem: Arc::new(Semaphore::new(1)),
-            _sftp: ManuallyDrop::new(sftp),
-            sess: self,
-        })
+        let ch = run_subsystem(sftp, ());
+        Ok(SftpAsync { ch: ch })
     }
 }
 
-/// wrapper around [`Sftp`]. Remember that since ssh2 uses a mutex to synchronize, we may get poor
-/// cooperation (but I don't think any deadlocks).
+/// wrapper around [`Sftp`].
 pub struct SftpAsync {
-    /// I have a hypothesis that only one normal open file can exist at a time?
-    operation_sem: Arc<Semaphore>,
-    /// prefixed with underscore to remember to not go through this directly
-    _sftp: ManuallyDrop<Sftp>,
-    sess: Arc<SessionAsync>,
+    ch: mpsc::Sender<SendMsgSftp>,
 }
 
 impl SftpAsync {
-    async fn call<T>(
+    async fn call<T: Send + 'static>(
         &self,
-        mut f: impl FnMut(&Sftp) -> std::result::Result<T, ssh2::Error>,
+        f: impl FnOnce(&Sftp) -> std::result::Result<T, ssh2::Error> + Send + Sync + 'static,
     ) -> Result<T, ssh2::Error> {
-        let _permit = self.operation_sem.acquire();
-        self.sess.call_ref(|_| f(&self._sftp)).await
+        let (snd, rcv) = oneshot::channel();
+        let f = move |sess: &mut Sftp| {
+            let _ = snd.send(f(sess));
+        };
+        self.ch.send(Box::new(f)).await.expect("closed");
+        rcv.await.expect("closed")
     }
 }
 
@@ -689,19 +171,14 @@ impl SftpAsync {
         mode: i32,
         open_type: ssh2::OpenType,
     ) -> Result<FileAsync, ssh2::Error> {
+        let filename = PathBuf::from(filename);
         let file = self
-            .call(|s| s.open_mode(filename, flags, mode, open_type))
+            .call(move |s| s.open_mode(filename, flags, mode, open_type))
             .await?;
 
-        Ok(FileAsync {
-            sem: PollSemaphore::new(Arc::clone(&self.operation_sem)),
-            operation_permit: None,
-            _file: ManuallyDrop::new(file),
-            readable: Box::pin(make_stream_ready_static(&self.sess, Interest::READABLE)),
-            writable: Box::pin(make_stream_ready_static(&self.sess, Interest::WRITABLE)),
-            sftp: Arc::clone(self),
-            sess: Arc::clone(&self.sess),
-        })
+        let ch = run_subsystem(file, ());
+
+        Ok(FileAsync { ch, fut: None })
     }
 
     pub async fn open_mode<P: AsRef<Path>>(
@@ -744,109 +221,64 @@ impl SftpAsync {
     }
 
     pub async fn shutdown(self) {
-        // put in manually drop and remove fields. Make sure sftp is dropped before session in case
-        // of unwind
-        let mut this = ManuallyDrop::new(self);
-        let this = &mut this;
-        let sem = unsafe { std::ptr::read(&this.operation_sem) };
-        let sess = unsafe { std::ptr::read(&mut this.sess) };
-        let mut sftp = unsafe { ManuallyDrop::take(&mut this._sftp) };
-
-        sem.acquire().await.expect("sem dropped").forget();
-        sem.close();
-        let (Ok(_) | Err(_)) = sess.call_ref(move |_| sftp.shutdown()).await;
-
-        if let Ok(sess) = Arc::try_unwrap(sess) {
-            sess.disconnect().await;
-        }
-    }
-}
-
-impl Drop for SftpAsync {
-    #[cold]
-    fn drop(&mut self) {
-        let mut sftp = unsafe { ManuallyDrop::take(&mut self._sftp) };
-        let sess = Arc::clone(&self.sess);
-        let sem = Arc::clone(&self.operation_sem);
-        tokio::spawn(async move {
-            sem.acquire().await.expect("sem dropped").forget();
-            sem.close();
-            let (Ok(_) | Err(_)) = sess.call_ref(move |_| sftp.shutdown()).await;
-
-            if let Ok(sess) = Arc::try_unwrap(sess) {
-                sess.disconnect().await;
-            }
-        });
+        drop(self)
     }
 }
 
 /// wrapper around [`ssh2::File`].
 pub struct FileAsync {
-    sem: PollSemaphore,
-    operation_permit: Option<OwnedSemaphorePermit>,
-    // prefixed with underscore to remember to not go through this directly
-    _file: ManuallyDrop<ssh2::File>,
-    // it's annoying to pin these, so we deal with boxed futures
-    readable: Pin<Box<dyn StreamReady>>,
-    writable: Pin<Box<dyn StreamReady>>,
-    // keeps the handle alive
-    sftp: Arc<SftpAsync>,
-    sess: Arc<SessionAsync>,
-}
-
-impl Drop for FileAsync {
-    #[cold]
-    fn drop(&mut self) {
-        let mut file = unsafe { ManuallyDrop::take(&mut self._file) };
-        // FIXME: technically racey with the spawn (can be fixed with some refcount hacks)
-        let sftp = Arc::clone(&self.sftp);
-        let sess = Arc::clone(&self.sess);
-        let _ = self.operation_permit.take();
-        tokio::spawn(async move {
-            let permit = sftp.operation_sem.acquire().await.expect("already closed");
-            if let Err(e) = sftp.sess.call_ref(move |_| file.close()).await {
-                log::error!("failed to close sftp file: {e}")
-            }
-            drop(permit);
-
-            if let Ok(sftp) = Arc::try_unwrap(sftp) {
-                sftp.shutdown().await;
-            }
-            if let Ok(sess) = Arc::try_unwrap(sess) {
-                sess.disconnect().await;
-            }
-        });
-    }
+    ch: mpsc::Sender<SendMsgFile>,
+    // FIXME: make this less horrible
+    fut: Option<Pin<Box<dyn Future<Output = Box<dyn Any + Send>> + Send + Sync>>>,
 }
 
 impl FileAsync {
-    async fn call<T>(
-        &mut self,
-        mut f: impl FnMut(&mut ssh2::File) -> Result<T, ssh2::Error>,
-    ) -> Result<T, ssh2::Error> {
-        let _permit = self.sftp.operation_sem.acquire().await.expect("already shutdown");
-        // note that the session itself is not borrowed mutably, only the file
-        self.sess.call_ref(|_| f(&mut self._file)).await
+    async fn call_static<T, F>(
+        ch: mpsc::Sender<SendMsgFile>,
+        f: F,
+    ) -> T
+    where
+        T: Send + Sync + 'static,
+        F: FnOnce(&mut ssh2::File) -> T,
+        F: Send + Sync + 'static
+    {
+        let (snd, rcv) = oneshot::channel();
+        let f = move |sess: &mut ssh2::File| {
+            let _ = snd.send(f(sess));
+        };
+        ch.send(Box::new(f)).await.expect("closed");
+        rcv.await.expect("closed")
     }
 
-    fn call_poll<T, E: IsWouldBlock>(
+    async fn call<T: Send + 'static>(
+        &mut self,
+        f: impl FnOnce(&mut ssh2::File) -> T + Send + Sync + 'static,
+    ) -> T {
+        let (snd, rcv) = oneshot::channel();
+        let f = move |sess: &mut ssh2::File| {
+            let _ = snd.send(f(sess));
+        };
+        self.ch.send(Box::new(f)).await.expect("closed");
+        rcv.await.expect("closed")
+    }
+
+    fn call_poll<T: Send + Sync + 'static>(
         &mut self,
         cx: &mut std::task::Context,
-        mut f: impl FnMut(&mut ssh2::File) -> Result<T, E>,
-    ) -> Poll<Result<T, E>> {
-        if self.operation_permit.is_none() {
-            let permit = ready!(self.sem.poll_acquire(cx)).expect("already shutdown");
-            self.operation_permit = Some(permit);
-        }
-        let res = self.sess
-            .call_poll(self.readable.as_mut(), self.writable.as_mut(), cx, |_| {
-                f(&mut self._file)
+        f: impl FnOnce(&mut ssh2::File) -> T + Send + Sync + 'static,
+    ) -> Poll<T> {
+        let fut = self.fut.get_or_insert_with(|| {
+            let ch = self.ch.clone();
+            let bx = Box::pin(async move {
+                let ret = Box::new(Self::call_static(ch, f).await);
+                ret as Box<dyn Any + Send>
             });
-        let res = ready!(res);
-        // release the permit!
-        self.operation_permit = None;
-
-        res.into()
+            bx as _
+        });
+        let res = ready!(fut.as_mut().poll(cx));
+        self.fut = None;
+        let res = res.downcast::<T>().ok().expect("type mismatch");
+        Poll::Ready(*res)
     }
 }
 
@@ -866,25 +298,7 @@ impl FileAsync {
     }
 
     pub async fn close(self) {
-        // manually put fields in variables to prevent normal drop impl while not leaking memory
-        let mut this = ManuallyDrop::new(self);
-        let sess = unsafe { std::ptr::read(&this.sess) };
-        let sftp = unsafe { std::ptr::read(&this.sftp) };
-        let _ = this.operation_permit.take();
-        let mut file = unsafe { ManuallyDrop::take(&mut this._file) };
-        // FIXME: there's a sorta double free that can happen here. calling ssh2::File::close
-        // should make the drop a nop, but that doesn't happen sometimes.
-        let permit = sftp.operation_sem.acquire().await;
-        if let Err(e) = sess.call_ref(move |_| file.close()).await {
-            log::error!("failed to close sftp file: {e}")
-        };
-        drop(permit);
-
-        // can drop session here since sftp holds a reference to it
-        drop(sess);
-        if let Ok(sftp) = Arc::try_unwrap(sftp) {
-            sftp.shutdown().await;
-        }
+        drop(self);
     }
 }
 
@@ -897,13 +311,15 @@ impl AsyncRead for FileAsync {
         use std::io::Read;
 
         let this = self.as_mut().get_mut();
-        this.call_poll(cx, |file| match file.read(buf.initialize_unfilled()) {
-            Ok(amt) => {
-                buf.advance(amt);
-                Ok(())
-            }
-            Err(e) => Err(e),
-        })
+        let sz = buf.remaining();
+        let read_buf = this.call_poll(cx, move |file| {
+            let mut buf = vec![0; sz];
+            file.read(&mut buf)?;
+            std::io::Result::Ok(buf)
+        });
+        assert_eq!(sz, buf.remaining(), "poll_read called with changing sizes");
+        buf.put_slice(&ready!(read_buf?));
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -915,8 +331,13 @@ impl AsyncWrite for FileAsync {
     ) -> Poll<std::io::Result<usize>> {
         use std::io::Write;
 
+        // FIXME: don't always allocate
+        let buf = buf.to_vec();
+
         let this = self.as_mut().get_mut();
-        this.call_poll(cx, |file| file.write(buf))
+        this.call_poll(cx, move |file| {
+            file.write(&buf)
+        })
     }
 
     fn poll_flush(
