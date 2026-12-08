@@ -6,13 +6,12 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.102"
 getopts = "0.2.24"
-tokio = { version = "1.52.1", features = ["full"] }
-tokio-rustls = "0.26.4"
+tokio = { workspace = true, features = ["full"] }
+tokio-rustls.workspace = true
 guber-wire.path = "../guber-wire"
-log = "0.4.29"
+log.workspace = true
 zbus_systemd = { version = "0.26000.0", features = ["systemd1", "zbus-async-tokio"] }
 futures = "0.3.32"
 tempfile = "3.27.0"
 ssh2 = "0.9.7"
-libc = "0.2.191"
-tokio-util = "0.7.20"
+libc.workspace = true

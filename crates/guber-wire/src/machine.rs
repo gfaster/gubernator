@@ -242,7 +242,7 @@ impl MachineDescState {
             mem_used: Memory::from_bytes(lock.sys.used_memory()),
             avg_avail_cpu: lock.sys.cpus().iter().map(|c| {
                 // already in percent, so bringing it up to thousandths
-                1000_u64.saturating_sub((c.cpu_usage() * 10.0) as u64)
+                1000_u64.saturating_sub((c.usage() * 10.0) as u64)
             }).sum(),
         }
     }
@@ -259,7 +259,8 @@ impl MachineDescState {
     pub async fn new() -> Self {
         let packages = Arc::new(find_packages::find_packages().await);
         let (sys, desc) = {
-            let sys = sysinfo::System::new_with_specifics(Self::tracked());
+            // true on linux as of sysinfo 0.40.5
+            let sys = sysinfo::System::new_with_specifics(Self::tracked()).expect("System is infallible");
             let uname = crate::uname::uname();
             let os = OsRelease::new().unwrap();
             let uname = (&uname).try_into().unwrap();

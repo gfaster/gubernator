@@ -5,3 +5,7 @@ members = [ "crates/guber-client" , "crates/guber-server", "crates/guber-wire"]
 
 [workspace.dependencies]
 quick-xml = { version = "0.39.2", features = ["async-tokio", "serialize"] }
+tokio = { version = "1.54.1" }
+tokio-rustls = "0.26.4"
+log = "0.4.29"
+libc = "0.2.186"

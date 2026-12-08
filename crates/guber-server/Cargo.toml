@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.102"
 getopts = "0.2.24"
-tokio = { version = "1.52.1", features = ["full"] }
-tokio-rustls = "0.26.4"
+tokio = { workspace = true, features = ["full"] }
+tokio-rustls.workspace = true
 guber-wire.path = "../guber-wire"
-log = "0.4.29"
+log.workspace = true
