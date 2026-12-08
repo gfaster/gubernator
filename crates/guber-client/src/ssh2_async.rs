@@ -314,7 +314,8 @@ impl AsyncRead for FileAsync {
         let sz = buf.remaining();
         let read_buf = this.call_poll(cx, move |file| {
             let mut buf = vec![0; sz];
-            file.read(&mut buf)?;
+            let amt = file.read(&mut buf)?;
+            buf.truncate(amt);
             std::io::Result::Ok(buf)
         });
         assert_eq!(sz, buf.remaining(), "poll_read called with changing sizes");
